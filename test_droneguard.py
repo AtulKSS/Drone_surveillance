@@ -1,0 +1,92 @@
+import math
+from droneguard_core import *
+
+def sim(text):
+    con = open_db(); alerts = run_text_scenario(con, text); return con, alerts
+
+def rules_of(alerts): return {a["rule"] for a in alerts}
+
+def test_truck_logged_with_context():
+    con, _ = sim("12:00 | blue truck at main gate")
+    d = rows(con, "SELECT * FROM detections")[0]
+    assert (d["label"], d["color"], d["zone"]) == ("truck", "blue", "main_gate")
+
+def test_alert_at_midnight():
+    assert "after_hours_intrusion" in rules_of(sim("00:01 | person at main gate")[1])
+
+def test_no_intrusion_alert_at_noon():
+    assert sim("12:00 | person at main gate")[1] == []
+
+def test_loitering_needs_dwell():
+    assert "loitering" not in rules_of(sim("12:00:00 | person at main gate\n12:00:30 | person at main gate")[1])
+    assert "loitering" in rules_of(sim("12:00:00 | person at main gate\n12:01:05 | person at main gate")[1])
+
+def test_alerts_not_duplicated():
+    _, a = sim("00:00:00 | person at main gate\n00:00:10 | person at main gate")
+    assert len(a) == 1
+
+def test_repeat_vehicle():
+    assert "repeat_vehicle" in rules_of(sim("09:00 | blue truck at main gate\n12:00 | blue truck at main gate")[1])
+
+def test_query_by_object_and_time():
+    con, _ = sim("09:00 | blue truck at main gate\n14:00 | white car on street")
+    assert len(search(con, "simulated", label="truck")) == 1
+    assert search(con, "simulated", start="13:00")[0]["description"] == "white car on street"
+    assert "truck" in offline_answer(con, "simulated", "show all truck events")
+
+TEL = dict(latitude=19.8, longitude=75.9, rel_alt=42.0, gb_yaw=0.0, gb_pitch=-90.0, focal_len=24.0, dzoom_ratio=1.0)
+
+def test_georeference_nadir():
+    o = (19.8, 75.9)
+    assert math.dist(pixel_to_ground(960, 540, 1920, 1080, TEL, o), (0, 0)) < 1e-6
+    east, north = pixel_to_ground(960, 0, 1920, 1080, TEL, o)    # image top = heading (north)
+    assert abs(east) < 1e-6 and north > 15
+
+def test_one_frame_noise_raises_nothing():
+    con = open_db(); a = Analyst(con, "v", min_hits=3)
+    assert a.step(1, datetime(2026, 1, 1, 0, 1), [{"label": "person", "zone": "main_gate"}]) == []
+
+def test_track_id_is_stable():
+    con = open_db(); a = Analyst(con, "v")
+    for i in range(5):
+        a.step(i, datetime(2026, 1, 1, 12, 0, i), [{"label": "car", "ground": (i*3.0, 0.0)}])
+    assert object_counts(con, "v") == [{"label": "car", "tracks": 1}]
+
+def test_tiny_rooftop_car_rejected():
+    assert not plausible("car", [500, 200, 545, 222], 1920, 1080, TEL)
+    assert plausible("car", [300, 800, 365, 920], 1920, 1080, TEL)
+
+def test_scattered_people_are_not_a_crowd():
+    con = open_db(); a = Analyst(con, "v", min_hits=1)
+    far = [{"label": "person", "ground": (i*20.0, 0.0)} for i in range(6)]
+    close = [{"label": "person", "ground": (i*1.0, 0.0)} for i in range(6)]
+    assert a.step(1, datetime(2026, 1, 1, 12), far) == []
+    b = Analyst(open_db(), "v", min_hits=1)
+    assert b.step(1, datetime(2026, 1, 1, 12), close)[0]["rule"] == "crowd"
+
+def walk(zones, clip_end=None):
+    a = Analyst(open_db(), "v", min_hits=2); got = []
+    for i, z in enumerate(zones):
+        dets = [] if z is None else [{"label": "person", "zone": z, "ground": (i*0.5, 0.0)}]
+        got += a.step(i, datetime(2026, 1, 1, 12, 0, i), dets)
+    if clip_end is not None:
+        got += a.end_clip(99, datetime(2026, 1, 1, 12, 0, clip_end))
+    return rules_of(got)
+
+def test_person_comes_out():
+    assert walk(["house_gate", "house_gate", "street", "street"]) == {"left_house"}
+
+def test_person_goes_in():
+    assert walk(["street", "street", "house_gate", None, None, None, None]) == {"entered_house"}
+
+def test_passerby_is_ignored():
+    assert walk(["street", "house_gate", "street", None, None, None, None]) == set()
+
+def test_clip_ending_is_not_an_entry():
+    assert walk(["street", "street", "house_gate"], clip_end=3) == set()
+
+def test_zone_projection_round_trip():
+    o = (GATE_REF["latitude"], GATE_REF["longitude"])
+    g = pixel_to_ground(950, 400, 1920, 1080, LANE_REF, o)
+    u, v = ground_to_pixel(g, 1920, 1080, LANE_REF, o)
+    assert abs(u-950) < 0.01 and abs(v-400) < 0.01
