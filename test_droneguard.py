@@ -136,3 +136,16 @@ def test_wrong_label_is_corrected_in_index_and_alert():
     apply_verdicts(con, "v", {sightings(con, "v", 2)[0]["id"]: "motorcycle"})
     assert sightings(con, "v", 2)[0]["label"] == "motorcycle"
     assert get_alerts(con, "v")[0]["message"].startswith("Motorcycle passed")
+
+def test_video_trucks_and_buses_become_cars():
+    con = open_db(); a = Analyst(con, "video", min_hits=1)
+    a.step(1, datetime(2026, 1, 1, 12), [{"label": "truck", "color": "white", "conf": 0.9},
+                                         {"label": "bus", "color": "white", "conf": 0.9}])
+    unify_labels(con)
+    assert {d["label"] for d in rows(con, "SELECT label FROM detections")} == {"car"}
+    assert rows(con, "SELECT description FROM frames")[0]["description"] == "2x white car"
+    assert search(con, "video", label="truck") == []
+
+def test_activity_log_line():
+    con, _ = sim("12:00 | blue truck at main gate")
+    assert activity_log(con, "simulated") == ["Blue truck spotted at main gate, 12:00."]

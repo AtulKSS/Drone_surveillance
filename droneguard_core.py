@@ -32,6 +32,10 @@ RULES = {"night_start": 22, "night_end": 6, "loiter_seconds": 60,
          "person_sure_conf": 0.60, "person_min_move_m": 1.5,   # reject static "person" clutter
          "gate_reach_m": 3.5, "vanish_s": 1.0, "pass_move_m": 3.0}
 
+# This property only ever has cars. The aerial detector calls the white car a truck or bus,
+# so drone-video labels are merged. Set to {} for a site with real trucks or buses.
+VIDEO_LABELS = {"van": "car", "truck": "car", "bus": "car"}
+
 # ---------- telemetry ----------
 def parse_srt(text):
     rows = []
@@ -441,6 +445,25 @@ def apply_verdicts(con, run, verdicts):
             dets = rows(con, "SELECT label, color, zone FROM detections WHERE run=? AND frame=?", (run, f["frame"]))
             con.execute("UPDATE frames SET description=? WHERE run=? AND frame=?",
                         (Analyst.describe([(0, None, d) for d in dets]), run, f["frame"]))
+
+def unify_labels(con, run="video", mapping=None):
+    """Apply VIDEO_LABELS to an indexed run: detections, frame descriptions and alert text."""
+    mapping = VIDEO_LABELS if mapping is None else mapping
+    with con:
+        for old, new in mapping.items():
+            con.execute("UPDATE detections SET label=? WHERE run=? AND label=?", (new, run, old))
+            con.execute("UPDATE alerts SET message=replace(message,?,?) WHERE run=?",
+                        (old.capitalize() + " ", new.capitalize() + " ", run))
+        for f in rows(con, "SELECT frame FROM frames WHERE run=?", (run,)):
+            dets = rows(con, "SELECT label, color, zone FROM detections WHERE run=? AND frame=?", (run, f["frame"]))
+            con.execute("UPDATE frames SET description=? WHERE run=? AND frame=?",
+                        (Analyst.describe([(0, None, d) for d in dets]), run, f["frame"]))
+
+def activity_log(con, run):
+    """One readable line per tracked object, e.g. 'Blue truck spotted at main gate, 12:00.'"""
+    return [" ".join(filter(None, [s["color"], s["label"]])).capitalize()
+            + f" spotted{' at ' + s['zones'].replace('_', ' ') if s['zones'] else ''}, {s['first_seen'][:5]}."
+            for s in sorted(sightings(con, run), key=lambda s: s["first_seen"])]
 
 def search(con, run, label=None, start="00:00", end="23:59", zone=None):
     sql = ("SELECT f.frame, f.wall, f.description, f.image_path FROM frames f WHERE f.run=? "

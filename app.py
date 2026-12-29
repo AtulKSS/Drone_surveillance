@@ -19,6 +19,7 @@ if source.startswith("Drone"):
         st.info("No processed video database found. Process a video first.")
         st.stop()
     con, run = open_db(DB_PATH), "video"
+    unify_labels(con)
 else:
     text = st.sidebar.text_area("One frame per line: HH:MM:SS | description", SAMPLE_SCENARIO, height=260)
     con, run = open_db(), "simulated"
@@ -39,13 +40,17 @@ a.metric("Frames indexed", len(search(con, run)))
 b.metric("Tracked objects", sum(x["tracks"] for x in counts))
 c.metric("Alerts", len(alerts))
 
-t1, t2, t3, t4 = st.tabs(["Alerts", "Frame index & search", "Objects", "Ask the agent"])
+t1, t0, t2, t3, t4 = st.tabs(["Alerts", "Activity log", "Frame index & search", "Objects", "Ask the agent"])
 with t1:
     if not alerts:
         st.write("No alerts raised.")
     for x in alerts:
         show_alert = {"HIGH": st.error, "MEDIUM": st.warning}.get(x["severity"], st.info)
         show_alert(f"**{x['severity']}** · {x['message']}  \n{x['recommendation']}")
+
+with t0:
+    for line in activity_log(con, run):
+        st.write(line)
 
 with t2:
     st.subheader("Search indexed frames")
@@ -138,7 +143,7 @@ with t2:
 with t3:
     if counts:
         st.bar_chart(pd.DataFrame(counts).set_index("label"))
-        st.caption("One row per unique object, not per frame.")
+        st.caption("One row per tracked object, not per frame.")
         st.dataframe(pd.DataFrame(sightings(con, run)), hide_index=True)
     else:
         st.info("No tracked objects in this data source.")
