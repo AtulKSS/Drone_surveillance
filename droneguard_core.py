@@ -24,10 +24,13 @@ LANE_REF = dict(latitude=19.836311, longitude=75.912095, rel_alt=42.1, gb_yaw=-7
 GATE_REF = dict(latitude=19.836336, longitude=75.911899, rel_alt=39.8, gb_yaw=118.1,
                 gb_pitch=-90.0, focal_len=24.0, dzoom_ratio=1.0)
 # the gate canopy plus a short approach on the street side
-GATE_ZONES_PX = {"house_gate": [(880, 345), (1035, 345), (1035, 455), (880, 455)]}
+GATE_ZONES_PX = {"house_gate": [(880, 345), (1035, 345), (1035, 455), (880, 455)],
+                 "gate_front": [(730, 230), (1000, 230), (1000, 580), (730, 580)]}
 ZONE_NAMES = list(GATE_ZONES_PX) + list(ZONES_PX)
 RULES = {"night_start": 22, "night_end": 6, "loiter_seconds": 60,
-         "loiter_radius_m": 4.0, "crowd_size": 5, "crowd_radius_m": 8.0, "near_miss_m": 2.5, "moving_mps": 2.0}
+         "loiter_radius_m": 4.0, "crowd_size": 5, "crowd_radius_m": 8.0, "near_miss_m": 2.5, "moving_mps": 2.0,
+         "person_sure_conf": 0.60, "person_min_move_m": 1.5,   # reject static "person" clutter
+         "gate_reach_m": 3.5, "vanish_s": 1.0, "pass_move_m": 3.0}
 
 # ---------- telemetry ----------
 def parse_srt(text):
@@ -136,7 +139,8 @@ def rows(con, sql, args=()):
 # ---------- streaming analyst: tracker + rules ----------
 class Analyst:
     """Feed frames in time order; alerts are returned the moment a rule fires."""
-    def __init__(self, con, run, rules=None, max_gap_s=2.0, min_hits=3):
+    def __init__(self, con, run, rules=None, max_gap_s=2.0, min_hits=3, gate=None):
+        self.gate = gate                 # ground position of the house gate
         self.con, self.run = con, run
         self.rules = {**RULES, **(rules or {})}
         self.max_gap, self.min_hits = max_gap_s, min_hits
@@ -147,23 +151,38 @@ class Analyst:
 
     def _match(self, det, wall, used):
         best, best_dist = None, 1e9
+        group = self._group(det["label"])
         for tid, tr in self.tracks.items():
-            if tr["closed"]:
+            if tid in used or tr["closed"] or tr["group"] != group:
                 continue
             gap = (wall - tr["last"]).total_seconds()
-            if tid in used or tr["group"] != self._group(det["label"]) or gap > self.max_gap:
-                continue
             if det.get("ground") and tr["ground"]:
-                dist = math.dist(det["ground"], tr["ground"])
-                if dist > 2.0 + 12.0*gap:              # plausible movement in metres
+                vx, vy = tr["vel"]
+                t = min(gap, 2.0)
+                expected = (tr["ground"][0] + vx*t, tr["ground"][1] + vy*t)
+                dist = min(math.dist(det["ground"], expected), math.dist(det["ground"], tr["ground"]))
+                parked = group != "person" and tr["moved"] < 2.0 and \
+                    math.dist(det["ground"], tr["ground"]) <= 3.0 and gap <= 60
+                limit = max(self.max_gap, 4.0) if group == "two_wheeler" else self.max_gap
+                reach = 2.0 + (12.0 if gap < 1 else 6.0)*gap
+                if not parked and (gap > limit or dist > reach):
                     continue
             else:                                       # text frames: same kind, colour, zone
-                if (det["label"], det.get("color"), det.get("zone")) != (tr["label"], tr["color"], tr["zone"]):
+                if gap > self.max_gap or (det["label"], det.get("color"), det.get("zone")) != \
+                        (tr["label"], tr["color"], tr["zone"]):
                     continue
                 dist = 0
             if dist < best_dist:
                 best, best_dist = tid, dist
         return best
+
+    def confirmed(self, tr):
+        """A 'person' that never moves and is never detected confidently is treated as clutter."""
+        if not tr["confs"] or (tr["group"] != "person" and
+                               tr["label"] not in {"motorcycle", "bicycle", "tricycle"}):
+            return True
+        median = sorted(tr["confs"])[len(tr["confs"]) // 2]
+        return median >= self.rules["person_sure_conf"] or tr["moved"] >= self.rules["person_min_move_m"]
 
     @staticmethod
     def _group(label):
@@ -181,7 +200,9 @@ class Analyst:
                     "group": self._group(det["label"]), "hits": 0, "speed": 0.0,
                     "ground": det.get("ground"), "zone": det.get("zone"), "last": wall,
                     "dwell_since": wall, "anchor": det.get("ground"),
-                    "born": det.get("zone"), "was_outside": False, "closed": False}
+                    "born": det.get("zone"), "was_outside": False, "closed": False,
+                    "start": det.get("ground"), "moved": 0.0, "vel": (0.0, 0.0), "vmax": 0.0,
+                    "confs": [], "far": 0.0}
             tr = self.tracks[tid]
             gap = (wall - tr["last"]).total_seconds()
             if gap > 0 and tr["ground"] and det.get("ground"):
@@ -190,6 +211,18 @@ class Analyst:
                           math.dist(det["ground"], tr["anchor"]) > self.rules["loiter_radius_m"])
             if det.get("zone") != tr["zone"] or moved_away:
                 tr["dwell_since"], tr["anchor"] = wall, det.get("ground")
+            det["track_id"] = tid
+            if det.get("conf") is not None:
+                tr["confs"].append(det["conf"])
+            g = det.get("ground")
+            if g and tr["start"]:
+                tr["moved"] = max(tr["moved"], math.dist(g, tr["start"]))
+                if gap > 0:
+                    tr["vel"] = ((g[0]-tr["ground"][0])/gap, (g[1]-tr["ground"][1])/gap)
+                    if tr["hits"] >= 3:
+                        tr["vmax"] = max(tr["vmax"], min(tr["speed"], 30))
+            if g and self.gate:
+                tr["far"] = max(tr["far"], math.dist(g, self.gate))
             if det.get("zone") != "house_gate":
                 tr["was_outside"] = True
             tr.update(ground=det.get("ground"), zone=det.get("zone"), last=wall, hits=tr["hits"]+1)
@@ -218,9 +251,14 @@ class Analyst:
                 self.con.execute("INSERT INTO detections VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (self.run, frame, wall.isoformat(sep=" "), tid, det["label"], det.get("color"),
                      det.get("conf"), det.get("zone"), g[0], g[1]))
-                if tr["hits"] < self.min_hits:          # ignore one-frame false detections
+                if tr["hits"] < self.min_hits or not self.confirmed(tr):   # noise or clutter
                     continue
                 zone = det.get("zone")
+                if tr["group"] == "two_wheeler" and zone in {"house_gate", "gate_front"} \
+                        and tr["moved"] >= self.rules["pass_move_m"]:
+                    alert(("pass", tid), "passed_gate", "MEDIUM" if night else "LOW", tid, "gate_front",
+                          f"{det['label'].capitalize()} passed in front of the house gate, {hhmm}.",
+                          "No action needed unless it stops or returns.")
                 name = " ".join(filter(None, [det.get("color"), det["label"]])).capitalize()
                 where = (zone or "property").replace("_", " ")
                 if zone in RESTRICTED and night:
@@ -242,8 +280,9 @@ class Analyst:
                               f"{name} seen {len(same)} times today, latest at {where}, {hhmm}.",
                               "Confirm it is an expected visitor (check the number plate).")
             for tid, tr, det in current:
-                if det["label"] in PERSON and tr["hits"] >= self.min_hits \
-                        and tr["born"] == "house_gate" and det.get("zone") != "house_gate":
+                if det["label"] in PERSON and tr["hits"] >= self.min_hits and self.confirmed(tr) \
+                        and tr["vmax"] < 4.0 and tr["born"] == "house_gate" and det.get("zone") != "house_gate":
+                    self.fired.add(("left", wall.date()))
                     alert(("exit", tid), "left_house", "HIGH" if night else "LOW", tid, "house_gate",
                           f"Person came out of the house gate, {hhmm}.",
                           "Confirm this is a household member or expected visitor.")
@@ -252,10 +291,12 @@ class Analyst:
                     tr["closed"] = True
                     t = tr["last"]
                     late = t.hour >= self.rules["night_start"] or t.hour < self.rules["night_end"]
+                    again = ("left", t.date()) in self.fired or ("exit", tid) in self.fired
                     alert(("enter", tid), "entered_house", "HIGH" if late else "LOW", tid, "house_gate",
-                          f"Person went in through the house gate, {t:%H:%M}.",
+                          f"Person {'entered the house again' if again else 'went in through the house gate'}, {t:%H:%M}.",
                           "Confirm this is a household member or expected visitor.")
-            people = [(t, tr, d) for t, tr, d in current if d["label"] in PERSON and tr["hits"] >= self.min_hits]
+            people = [(t, tr, d) for t, tr, d in current
+                      if d["label"] in PERSON and tr["hits"] >= self.min_hits and self.confirmed(tr)]
             def near(a, b):                             # text frames have no coordinates: use zone
                 if a.get("ground") and b.get("ground"):
                     return math.dist(a["ground"], b["ground"]) <= self.rules["crowd_radius_m"]
@@ -276,16 +317,30 @@ class Analyst:
         return new_alerts
 
     def _went_in(self, tr, wall):
-        return (not tr["closed"] and tr["group"] == "person" and tr["hits"] >= self.min_hits
-                and tr["zone"] == "house_gate" and tr["was_outside"]
-                and (wall - tr["last"]).total_seconds() > self.max_gap)
+        if tr["closed"] or tr["group"] != "person" or tr["hits"] < self.min_hits \
+                or not self.confirmed(tr) or tr["vmax"] >= 4.0 \
+                or (wall - tr["last"]).total_seconds() <= self.rules["vanish_s"]:
+            return False
+        if self.gate and tr["ground"]:       # vanished close to the gate after walking towards it
+            d = math.dist(tr["ground"], self.gate)
+            return d <= self.rules["gate_reach_m"] and tr["far"] - d >= 1.5
+        return tr["zone"] == "house_gate" and tr["was_outside"]
 
     def end_clip(self, frame, wall):
-        """Call when a video ends. People still visible then are NOT reported as gone inside."""
-        pending = {i: t for i, t in self.tracks.items() if self._went_in(t, wall)}
+        """Call when a video ends: report late entries, then remove clutter from the index."""
+        pending = any(self._went_in(t, wall) for t in self.tracks.values())
         alerts = self.step(frame, wall, [], "End of clip.") if pending else []
-        for t in self.tracks.values():
-            t["closed"] = True
+        with self.con:
+            for tid, tr in self.tracks.items():
+                if not tr["closed"] and (not self.confirmed(tr) or tr["hits"] < self.min_hits):
+                    self.con.execute("DELETE FROM detections WHERE run=? AND track_id=?", (self.run, tid))
+            for f in rows(self.con, "SELECT frame FROM frames WHERE run=?", (self.run,)):
+                dets = rows(self.con, "SELECT label, color, zone FROM detections WHERE run=? AND frame=?",
+                            (self.run, f["frame"]))
+                self.con.execute("UPDATE frames SET description=? WHERE run=? AND frame=?",
+                                 (self.describe([(0, None, d) for d in dets]), self.run, f["frame"]))
+        for tr in self.tracks.values():
+            tr["closed"] = True
         return alerts
 
     @staticmethod
@@ -338,6 +393,55 @@ SAMPLE_SCENARIO = """\
 """
 
 # ---------- queries + agent ----------
+# ---------- second-stage verification of each tracked object ----------
+CLASSES = {"person", "car", "van", "truck", "bus", "motorcycle", "bicycle", "tricycle", "none"}
+
+def verify_with_gemini(crops, model=None):
+    """crops: {track_id: [jpeg bytes]}. Returns {track_id: class or 'none'}."""
+    import json
+    from google import genai
+    from google.genai import types
+    client = genai.Client()
+    verdicts, ids = {}, list(crops)
+    for start in range(0, len(ids), 20):
+        parts = ["Each object has crops from a drone camera about 40 m high, with the object inside a red box. "
+                 "Decide what is really in the box. Rooftop items, water tanks, pots, cloth, shadows and debris "
+                 "are 'none'. If unsure, answer 'none'. Allowed classes: " + ", ".join(sorted(CLASSES)) +
+                 '. Reply with JSON only, such as {"3": "car", "7": "none"}.']
+        for tid in ids[start:start+20]:
+            parts.append(f"Object {tid}:")
+            parts += [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in crops[tid]]
+        reply = client.models.generate_content(
+            model=model or os.getenv("GEMINI_MODEL", "gemini-3.8-flash"), contents=parts,
+            config=types.GenerateContentConfig(response_mime_type="application/json"))
+        for key, value in json.loads(reply.text).items():
+            if str(key).isdigit() and int(key) in crops and value in CLASSES:
+                verdicts[int(key)] = value
+    return verdicts
+
+def apply_verdicts(con, run, verdicts):
+    """Remove rejected objects and their alerts, and correct wrong labels."""
+    with con:
+        for tid, new in verdicts.items():
+            old = [r["label"] for r in rows(con, "SELECT label FROM detections WHERE run=? AND track_id=?", (run, tid))]
+            if not old:
+                continue
+            old = max(set(old), key=old.count)
+            if new == "none" or Analyst._group(new) != Analyst._group(old):
+                con.execute("DELETE FROM alerts WHERE run=? AND track_id=?", (run, tid))
+            else:
+                for a in rows(con, "SELECT rowid AS r, message FROM alerts WHERE run=? AND track_id=?", (run, tid)):
+                    msg = a["message"].replace(old.capitalize(), new.capitalize())
+                    con.execute("UPDATE alerts SET message=? WHERE rowid=?", (msg, a["r"]))
+            if new == "none":
+                con.execute("DELETE FROM detections WHERE run=? AND track_id=?", (run, tid))
+            else:
+                con.execute("UPDATE detections SET label=? WHERE run=? AND track_id=?", (new, run, tid))
+        for f in rows(con, "SELECT frame FROM frames WHERE run=?", (run,)):
+            dets = rows(con, "SELECT label, color, zone FROM detections WHERE run=? AND frame=?", (run, f["frame"]))
+            con.execute("UPDATE frames SET description=? WHERE run=? AND frame=?",
+                        (Analyst.describe([(0, None, d) for d in dets]), run, f["frame"]))
+
 def search(con, run, label=None, start="00:00", end="23:59", zone=None):
     sql = ("SELECT f.frame, f.wall, f.description, f.image_path FROM frames f WHERE f.run=? "
            "AND substr(f.wall,12,5) BETWEEN ? AND ?")
@@ -349,10 +453,28 @@ def search(con, run, label=None, start="00:00", end="23:59", zone=None):
         sql += ")"
     return rows(con, sql + " ORDER BY f.wall", args)
 
+def sightings(con, run, min_hits=None):
+    """One entry per unique object, however many frames it appears in."""
+    min_hits = min_hits or min_hits_for(run)
+    tracks = {}
+    for d in rows(con, "SELECT * FROM detections WHERE run=? ORDER BY wall", (run,)):
+        tracks.setdefault(d["track_id"], []).append(d)
+    def common(values):
+        values = [v for v in values if v]
+        return max(set(values), key=values.count) if values else None
+    out = []
+    for tid, ds in sorted(tracks.items()):
+        if len(ds) >= min_hits:
+            zones = list(dict.fromkeys(d["zone"] for d in ds if d["zone"]))
+            out.append({"id": tid, "label": common(d["label"] for d in ds),
+                        "color": common(d["color"] for d in ds), "first_seen": ds[0]["wall"][11:19],
+                        "last_seen": ds[-1]["wall"][11:19], "frames": len(ds), "zones": ", ".join(zones)})
+    return out
+
 def object_counts(con, run, min_hits=1):
-    return rows(con, "SELECT label, COUNT(*) AS tracks FROM (SELECT label, track_id FROM detections "
-                "WHERE run=? GROUP BY track_id HAVING COUNT(*)>=?) GROUP BY label ORDER BY tracks DESC",
-                (run, min_hits))
+    labels = [s["label"] for s in sightings(con, run, min_hits)]
+    return sorted(({"label": l, "tracks": labels.count(l)} for l in set(labels)),
+                  key=lambda x: (-x["tracks"], x["label"]))
 
 def get_alerts(con, run):
     return rows(con, "SELECT wall, severity, rule, message, recommendation FROM alerts WHERE run=? ORDER BY wall", (run,))
@@ -373,9 +495,10 @@ def offline_answer(con, run, q):
                          for a in get_alerts(con, run)) or "No alerts were raised."
     label = next((l for w, l in WORDS.items() if re.search(rf"\b{w}s?\b", q)), None)
     if label:
-        hits = search(con, run, label=label)
-        return f"{label}: {len(hits)} frame(s). " + " | ".join(
-            f"{h['wall'][11:19]} {h['description']}" for h in hits[:8])
+        found = [s for s in sightings(con, run) if s["label"] == label]
+        return f"{len(found)} {label}(s). " + " | ".join(
+            f"#{s['id']} {s['color'] or ''} {label}, {s['first_seen']}-{s['last_seen']}"
+            f"{' at ' + s['zones'] if s['zones'] else ''}" for s in found)
     return summarize(con, run)
 
 def ask(con, run, question, model=None):
@@ -389,12 +512,12 @@ def ask(con, run, question, model=None):
         """All security alerts with severity and recommendation."""
         return get_alerts(con, run)
     def count_objects() -> list:
-        """Approximate number of distinct tracked objects per label."""
-        return object_counts(con, run, min_hits_for(run))
+        """Unique objects (one row each) with colour, first and last seen, and zones."""
+        return sightings(con, run)
     try:
         from google import genai
         from google.genai import types
-        client = genai.Client()
+        client = genai.Client()        # keep a reference, or it is closed mid-request
         reply = client.models.generate_content(
             model=model or os.getenv("GEMINI_MODEL", "gemini-3.8-flash"), contents=question,
             config=types.GenerateContentConfig(

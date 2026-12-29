@@ -90,3 +90,49 @@ def test_zone_projection_round_trip():
     g = pixel_to_ground(950, 400, 1920, 1080, LANE_REF, o)
     u, v = ground_to_pixel(g, 1920, 1080, LANE_REF, o)
     assert abs(u-950) < 0.01 and abs(v-400) < 0.01
+
+def feed(analyst, path, label="person", conf=0.5, start=0):
+    got = []
+    for i, p in enumerate(path):
+        dets = [] if p is None else [{"label": label, "ground": p, "conf": conf, "zone": "gate_front"}]
+        got += analyst.step(start+i, datetime(2026, 1, 1, 12, 0, start+i), dets)
+    return got
+
+def test_static_weak_person_is_clutter():
+    con = open_db(); a = Analyst(con, "video", min_hits=3)
+    feed(a, [(10.0, 10.0)]*8); a.end_clip(99, datetime(2026, 1, 1, 12, 0, 9))
+    assert sightings(con, "video", 3) == []
+
+def test_parked_car_is_one_object_despite_dropouts():
+    con = open_db(); a = Analyst(con, "v")
+    feed(a, [(5.0, 5.0)]*4 + [None]*8 + [(5.3, 5.0)]*4, "car", 0.9)
+    assert object_counts(con, "v") == [{"label": "car", "tracks": 1}]
+
+def test_motorcycle_passing_gate_alerts_once():
+    a = Analyst(open_db(), "v", min_hits=2)
+    got = feed(a, [(0.0, y*3.0) for y in range(6)], "motorcycle", 0.8)
+    assert [x["rule"] for x in got] == ["passed_gate"]
+
+def test_person_goes_back_in_near_gate():
+    a = Analyst(open_db(), "v", min_hits=2, gate=(0.0, 0.0))
+    got = feed(a, [(8.0, 0), (6.5, 0), (5.0, 0), (3.5, 0), (2.5, 0), None, None, None])
+    assert [x["rule"] for x in got] == ["entered_house"]
+
+def test_static_weak_motorcycle_is_clutter():
+    con = open_db(); a = Analyst(con, "video", min_hits=3)
+    feed(a, [(10.0, 10.0)]*8, "motorcycle", 0.45); a.end_clip(99, datetime(2026, 1, 1, 12, 0, 9))
+    assert sightings(con, "video", 3) == []
+
+def test_rejected_object_and_its_alert_are_removed():
+    con = open_db(); a = Analyst(con, "v", min_hits=2)
+    feed(a, [(0.0, y*3.0) for y in range(6)], "tricycle", 0.8)
+    tid = sightings(con, "v", 2)[0]["id"]
+    apply_verdicts(con, "v", {tid: "none"})
+    assert sightings(con, "v", 2) == [] and get_alerts(con, "v") == []
+
+def test_wrong_label_is_corrected_in_index_and_alert():
+    con = open_db(); a = Analyst(con, "v", min_hits=2)
+    feed(a, [(0.0, y*3.0) for y in range(6)], "tricycle", 0.8)
+    apply_verdicts(con, "v", {sightings(con, "v", 2)[0]["id"]: "motorcycle"})
+    assert sightings(con, "v", 2)[0]["label"] == "motorcycle"
+    assert get_alerts(con, "v")[0]["message"].startswith("Motorcycle passed")
