@@ -136,9 +136,10 @@ with t2:
             col.image(frame["image_path"], caption=f"{frame['wall'][11:19]} · {frame['description']}")
 
 with t3:
-    if counts: st.bar_chart(pd.DataFrame(counts).set_index("label"))
-    st.caption("One row per unique object, not per frame.")
-    st.dataframe(pd.DataFrame(sightings(con, run)), hide_index=True)        st.bar_chart(pd.DataFrame(counts).set_index("label"))
+    if counts:
+        st.bar_chart(pd.DataFrame(counts).set_index("label"))
+        st.caption("One row per unique object, not per frame.")
+        st.dataframe(pd.DataFrame(sightings(con, run)), hide_index=True)
     else:
         st.info("No tracked objects in this data source.")
 
